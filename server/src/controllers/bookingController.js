@@ -144,7 +144,8 @@ async function recordCheckOut(req, res, next) {
       net_total: net_total !== undefined ? net_total : req.body.netTotal,
       billableDays,
       billable_days,
-      residencyId: residency_id
+      residencyId: residency_id,
+      userId: req.profile?.id
     });
 
     res.json(result);

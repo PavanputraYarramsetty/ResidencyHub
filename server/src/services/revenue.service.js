@@ -1,49 +1,48 @@
-const { bookings, rooms, floors, categories } = require('./datastore');
+const {
+  assertSupabase,
+  unwrap,
+  normalizeBooking,
+  ensureInitialInventory,
+} = require('./db.helpers');
 const { getCache, setCache, TTL } = require('./cache.service');
 
 class RevenueService {
   /**
-   * Compute aggregated revenue summary with date, floor, and category breakdowns
+   * Compute aggregated revenue summary with date, floor, and category breakdowns from Supabase
    */
   async getRevenueSummary({ residencyId, from_date, to_date, floor_id, category_id, period }) {
     const cacheKey = `residency:${residencyId}:revenue:${from_date || ''}:${to_date || ''}:${floor_id || ''}:${category_id || ''}:${period || ''}`;
 
     const cached = await getCache(cacheKey);
-    if (cached) {
-      return cached;
-    }
+    if (cached) return cached;
 
-    const categoriesMap = {};
-    categories.forEach((c) => { categoriesMap[c.id] = c; });
+    await ensureInitialInventory();
+    const db = assertSupabase();
 
-    const floorsMap = {};
-    floors.forEach((f) => { floorsMap[f.id] = f; });
+    let query = db
+      .from('bookings')
+      .select('*, rooms(*, room_categories(*), floors(*))')
+      .eq('status', 'checked_out')
+      .order('check_out', { ascending: false });
 
-    let completedBookings = bookings.filter((b) => b.status === 'checked_out');
+    if (from_date) query = query.gte('check_out', `${from_date}T00:00:00.000Z`);
+    if (to_date) query = query.lte('check_out', `${to_date}T23:59:59.999Z`);
 
-    if (from_date) {
-      completedBookings = completedBookings.filter((b) => b.check_out && b.check_out.split('T')[0] >= from_date);
-    }
-    if (to_date) {
-      completedBookings = completedBookings.filter((b) => b.check_out && b.check_out.split('T')[0] <= to_date);
-    }
+    const rows = unwrap(await query, 'Fetch completed bookings for revenue') || [];
 
-    const enriched = completedBookings
+    const enriched = rows
       .map((b) => {
-        const rm = rooms.find((r) => r.id === b.room_id) || { room_number: '—' };
-        const cat = categoriesMap[rm.category_id] || { id: rm.category_id, name: 'Standard' };
-        const flr = floorsMap[rm.floor_id] || { id: rm.floor_id, floor_name: 'Ground Floor', floor_number: 0 };
-
+        const norm = normalizeBooking(b);
         return {
-          id: b.id,
-          check_out: b.check_out,
-          total_amount: b.total_amount,
-          billable_days: b.billable_days,
-          rate_per_day: b.rate_per_day,
-          rooms: {
-            ...rm,
-            room_categories: cat,
-            floors: flr,
+          id: norm.id,
+          check_out: norm.check_out,
+          total_amount: norm.total_amount,
+          billable_days: norm.billable_days,
+          rate_per_day: norm.rate_per_day,
+          rooms: norm.rooms || {
+            room_number: '—',
+            room_categories: { name: 'Standard' },
+            floors: { floor_name: 'Ground Floor', floor_number: 0 },
           },
         };
       })
@@ -56,7 +55,6 @@ class RevenueService {
     const totalRevenue = enriched.reduce((sum, b) => sum + (parseFloat(b.total_amount) || 0), 0);
     const totalBookings = enriched.length;
 
-    // Group by date
     const byDate = {};
     enriched.forEach((b) => {
       const date = b.check_out?.split('T')[0] || new Date().toISOString().split('T')[0];
@@ -65,7 +63,6 @@ class RevenueService {
       byDate[date].bookings += 1;
     });
 
-    // Group by floor
     const byFloor = {};
     enriched.forEach((b) => {
       const floorName = b.rooms?.floors?.floor_name || 'Unknown';
@@ -74,7 +71,6 @@ class RevenueService {
       byFloor[floorName].bookings += 1;
     });
 
-    // Group by category
     const byCategory = {};
     enriched.forEach((b) => {
       const catName = b.rooms?.room_categories?.name || 'Unknown';

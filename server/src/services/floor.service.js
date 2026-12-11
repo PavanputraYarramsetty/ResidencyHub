@@ -1,82 +1,81 @@
-const { floors, rooms, categories, bookings, customers, generateUuid } = require('./datastore');
+const {
+  assertSupabase,
+  unwrap,
+  UUID_REGEX,
+  normalizeCategory,
+  normalizeFloor,
+  normalizeRoom,
+  normalizeBooking,
+  ensureInitialInventory,
+} = require('./db.helpers');
 const { logger } = require('../utils/logger');
-const { getCache, setCache, invalidateFloorsCache, TTL } = require('./cache.service');
+const { getCache, setCache, invalidateFloorsCache, invalidateRoomsCache, TTL } = require('./cache.service');
 const { NotFoundError, BadRequestError } = require('../utils/errors');
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 class FloorService {
   /**
-   * Fetch all floors with nested rooms and computed occupancy statistics.
+   * Fetch all floors with nested rooms, active bookings, and computed occupancy statistics.
    */
   async getFloors(residencyId) {
     const cacheKey = `residency:${residencyId}:floors`;
+    const cached = await getCache(cacheKey);
+    if (cached) {
+      return cached;
+    }
 
-    // Filter floors for this residency
-    const residencyFloors = floors
-      .filter((f) => !f.residency_id || f.residency_id === residencyId)
-      .sort((a, b) => a.floor_number - b.floor_number);
+    await ensureInitialInventory();
+    const db = assertSupabase();
 
-    const customersMap = {};
-    customers.forEach((c) => {
-      customersMap[c.id] = c;
-    });
+    const [floorsRes, roomsRes, categoriesRes, bookingsRes] = await Promise.all([
+      db.from('floors').select('*').order('floor_number', { ascending: true }),
+      db.from('rooms').select('*').order('room_number', { ascending: true }),
+      db.from('room_categories').select('*').order('price_per_24_hours', { ascending: true }),
+      db
+        .from('bookings')
+        .select('*, customers(*)')
+        .eq('status', 'checked_in')
+        .order('created_at', { ascending: false }),
+    ]);
 
-    // Active bookings map: room_id -> booking
-    const activeBookings = bookings.filter((b) =>
-      ['booked', 'checked_in'].includes(b.status) &&
-      (!b.residency_id || b.residency_id === residencyId)
-    );
-
-    const bookingByRoomId = {};
-    activeBookings.forEach((b) => {
-      let cust = customersMap[b.customer_id] || b.customers || null;
-      if (!cust || !cust.full_name || cust.full_name === 'Guest') {
-        const found = customers.find(
-          (c) => c.id === b.customer_id || (b.phone && c.phone === b.phone)
-        );
-        if (found) {
-          cust = found;
-        } else {
-          cust = {
-            id: b.customer_id,
-            full_name: b.full_name || 'Guest',
-            phone: b.phone || '—',
-          };
-        }
-      }
-
-      bookingByRoomId[b.room_id] = {
-        ...b,
-        full_name: b.full_name || cust.full_name || 'Guest',
-        phone: b.phone || cust.phone || '—',
-        customers: cust || { full_name: b.full_name || 'Guest', phone: b.phone || '—' },
-      };
-    });
+    const floorsData = unwrap(floorsRes, 'Fetch floors') || [];
+    const roomsData = unwrap(roomsRes, 'Fetch rooms') || [];
+    const categoriesData = unwrap(categoriesRes, 'Fetch room categories') || [];
+    const activeBookingsData = unwrap(bookingsRes, 'Fetch active bookings') || [];
 
     const categoriesMap = {};
-    categories.forEach((c) => {
-      categoriesMap[c.id] = c;
+    categoriesData.forEach((c) => {
+      const norm = normalizeCategory(c);
+      categoriesMap[norm.id] = norm;
     });
 
-    const floorsWithStats = residencyFloors.map((floor) => {
-      const floorRooms = rooms
-        .filter((r) => r.floor_id === floor.id || r.floor_id === `floor-${floor.floor_number}`)
-        .map((room) => {
-          const category = categoriesMap[room.category_id] || {
+    const bookingByRoomId = {};
+    activeBookingsData.forEach((b) => {
+      if (!bookingByRoomId[b.room_id]) {
+        bookingByRoomId[b.room_id] = normalizeBooking(b);
+      }
+    });
+
+    const floorsWithStats = floorsData.map((rawFloor) => {
+      const floor = normalizeFloor(rawFloor);
+      const floorRooms = roomsData
+        .filter((r) => r.floor_id === floor.id)
+        .map((rawRoom) => {
+          const room = normalizeRoom(rawRoom);
+          const category = categoriesMap[room.category_id] || normalizeCategory({
             id: room.category_id,
             name: 'Standard',
-            base_price: 1500,
-            max_occupancy: 2,
-          };
+            price_per_24_hours: 1500,
+            max_persons: 2,
+          });
 
-          const rawBk = bookingByRoomId[room.id] || bookingByRoomId[room.room_number] || null;
-          const isAvailable = room.status === 'available' || !rawBk;
-          const isMaintenance = room.status === 'maintenance';
+          const rawBk = bookingByRoomId[room.id] || null;
+          let effectiveStatus = room.status || 'available';
+          if (rawBk) {
+            effectiveStatus = 'occupied';
+          } else if (effectiveStatus === 'occupied') {
+            effectiveStatus = 'available';
+          }
 
-          const effectiveStatus = isMaintenance
-            ? 'maintenance'
-            : (isAvailable ? 'available' : 'occupied');
           const activeBk = effectiveStatus === 'occupied' ? rawBk : null;
 
           return {
@@ -111,46 +110,64 @@ class FloorService {
   }
 
   /**
-   * Create or upsert a floor for a residency
+   * Create or upsert a floor
    */
   async createFloor({ residencyId, floorNumber, floorName }) {
     if (floorNumber === undefined && !floorName) {
       throw new BadRequestError('floor_number or floor_name is required');
     }
 
+    await ensureInitialInventory();
+    const db = assertSupabase();
+
+    const existingAll = unwrap(
+      await db.from('floors').select('*').order('floor_number', { ascending: true }),
+      'Check existing floors'
+    ) || [];
+
     let resolvedFloorNumber = floorNumber;
     if (resolvedFloorNumber === undefined || resolvedFloorNumber === null || resolvedFloorNumber === '' || isNaN(Number(resolvedFloorNumber))) {
-      const maxFloor = floors.length > 0 ? Math.max(...floors.map((f) => f.floor_number)) : -1;
+      const maxFloor = existingAll.length > 0 ? Math.max(...existingAll.map((f) => f.floor_number)) : -1;
       resolvedFloorNumber = maxFloor + 1;
     } else {
       resolvedFloorNumber = Number(resolvedFloorNumber);
     }
 
-    const resolvedFloorName = (floorName ? String(floorName).trim() : '') || (resolvedFloorNumber === 0 ? 'Ground Floor' : `Floor ${resolvedFloorNumber}`);
+    const resolvedFloorName =
+      (floorName ? String(floorName).trim() : '') ||
+      (resolvedFloorNumber === 0 ? 'Ground Floor' : `Floor ${resolvedFloorNumber}`);
 
-    const existingFloor = floors.find(
-      (f) => (!f.residency_id || f.residency_id === residencyId) && f.floor_number === resolvedFloorNumber
-    );
+    const existingFloor = existingAll.find((f) => f.floor_number === resolvedFloorNumber);
 
     if (existingFloor) {
-      existingFloor.floor_name = resolvedFloorName;
+      const updated = unwrap(
+        await db
+          .from('floors')
+          .update({ floor_name: resolvedFloorName, updated_at: new Date().toISOString() })
+          .eq('id', existingFloor.id)
+          .select()
+          .single(),
+        'Update existing floor'
+      );
       await invalidateFloorsCache(residencyId);
-      return { floor: { ...existingFloor, rooms: [] }, isNew: false };
+      return { floor: { ...normalizeFloor(updated), rooms: [] }, isNew: false };
     }
 
-    const newFloor = {
-      id: generateUuid(),
-      residency_id: residencyId,
-      floor_number: resolvedFloorNumber,
-      floor_name: resolvedFloorName,
-      created_at: new Date().toISOString(),
-    };
+    const inserted = unwrap(
+      await db
+        .from('floors')
+        .insert({
+          floor_number: resolvedFloorNumber,
+          floor_name: resolvedFloorName,
+        })
+        .select()
+        .single(),
+      'Create floor'
+    );
 
-    floors.push(newFloor);
     await invalidateFloorsCache(residencyId);
     logger.success(`Floor created: ${resolvedFloorName} (${resolvedFloorNumber})`);
-
-    return { floor: { ...newFloor, rooms: [] }, isNew: true };
+    return { floor: { ...normalizeFloor(inserted), rooms: [] }, isNew: true };
   }
 
   /**
@@ -158,24 +175,37 @@ class FloorService {
    */
   async updateFloor({ id, residencyId, floorNumber, floorName }) {
     if (!id) throw new BadRequestError('Floor id is required');
+    const db = assertSupabase();
 
-    let targetFloor = floors.find((f) => f.id === id);
-    if (!targetFloor && !UUID_REGEX.test(id)) {
+    let targetFloor = null;
+    if (UUID_REGEX.test(id)) {
+      const res = await db.from('floors').select('*').eq('id', id).maybeSingle();
+      targetFloor = unwrap(res, 'Find floor by id');
+    } else {
       const cleanNum = parseInt(String(id).replace(/^floor-/, ''), 10);
-      targetFloor = floors.find((f) => f.floor_number === cleanNum);
+      if (!isNaN(cleanNum)) {
+        const res = await db.from('floors').select('*').eq('floor_number', cleanNum).maybeSingle();
+        targetFloor = unwrap(res, 'Find floor by number');
+      }
     }
 
     if (!targetFloor) throw new NotFoundError('Floor not found');
 
+    const updates = { updated_at: new Date().toISOString() };
     if (floorNumber !== undefined && floorNumber !== null && !isNaN(Number(floorNumber))) {
-      targetFloor.floor_number = Number(floorNumber);
+      updates.floor_number = Number(floorNumber);
     }
     if (floorName) {
-      targetFloor.floor_name = String(floorName).trim();
+      updates.floor_name = String(floorName).trim();
     }
 
+    const updated = unwrap(
+      await db.from('floors').update(updates).eq('id', targetFloor.id).select().single(),
+      'Update floor'
+    );
+
     await invalidateFloorsCache(residencyId);
-    return targetFloor;
+    return normalizeFloor(updated);
   }
 
   /**
@@ -183,38 +213,46 @@ class FloorService {
    */
   async deleteFloor({ id, residencyId }) {
     if (!id) return { message: 'Floor deleted successfully' };
+    const db = assertSupabase();
 
-    let floorIndex = floors.findIndex((f) => f.id === id);
-    if (floorIndex === -1 && !UUID_REGEX.test(id)) {
+    let targetFloor = null;
+    if (UUID_REGEX.test(id)) {
+      const res = await db.from('floors').select('*').eq('id', id).maybeSingle();
+      targetFloor = unwrap(res, 'Find floor for deletion');
+    } else {
       const cleanNum = parseInt(String(id).replace(/^floor-/, ''), 10);
-      floorIndex = floors.findIndex((f) => f.floor_number === cleanNum);
+      if (!isNaN(cleanNum)) {
+        const res = await db.from('floors').select('*').eq('floor_number', cleanNum).maybeSingle();
+        targetFloor = unwrap(res, 'Find floor by number for deletion');
+      }
     }
 
-    if (floorIndex === -1) {
+    if (!targetFloor) {
       await invalidateFloorsCache(residencyId);
       return { message: 'Floor pruned successfully', id };
     }
 
-    const deletedFloor = floors.splice(floorIndex, 1)[0];
+    const floorRooms = unwrap(
+      await db.from('rooms').select('id').eq('floor_id', targetFloor.id),
+      'Fetch floor rooms for deletion'
+    ) || [];
 
-    // Cascade delete rooms and bookings
-    const roomsToDelete = rooms.filter((r) => r.floor_id === deletedFloor.id);
-    const roomIds = roomsToDelete.map((r) => r.id);
-
-    for (let i = rooms.length - 1; i >= 0; i--) {
-      if (rooms[i].floor_id === deletedFloor.id) {
-        rooms.splice(i, 1);
-      }
+    const roomIds = floorRooms.map((r) => r.id);
+    if (roomIds.length > 0) {
+      unwrap(
+        await db.from('bookings').delete().in('room_id', roomIds),
+        'Delete bookings for floor rooms'
+      );
     }
 
-    for (let i = bookings.length - 1; i >= 0; i--) {
-      if (roomIds.includes(bookings[i].room_id)) {
-        bookings.splice(i, 1);
-      }
-    }
+    unwrap(
+      await db.from('floors').delete().eq('id', targetFloor.id),
+      'Delete floor'
+    );
 
     await invalidateFloorsCache(residencyId);
-    return { message: 'Floor deleted successfully', id: deletedFloor.id };
+    await invalidateRoomsCache(residencyId);
+    return { message: 'Floor deleted successfully', id: targetFloor.id };
   }
 }
 

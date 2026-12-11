@@ -9,6 +9,10 @@ export const roomService = {
     const res = await api.get(`/rooms/${id}`);
     return res.data;
   },
+  getRoom: async (id) => {
+    const res = await api.get(`/rooms/${id}`);
+    return res.data;
+  },
   createRoom: async (roomData) => {
     const res = await api.post('/rooms', roomData);
     return res.data;

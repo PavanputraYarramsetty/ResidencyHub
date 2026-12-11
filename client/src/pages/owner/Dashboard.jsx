@@ -76,13 +76,14 @@ export function OwnerDashboard() {
   async function handleConfirmBooking(bookingData) {
     try {
       await bookingService.createBooking(bookingData);
-    } catch (err) {
-      console.warn('Booking notice (fallback occupy):', err);
-    } finally {
       markRoomOccupied(bookingData.room_id, bookingData);
       setIsBookingModalOpen(false);
       setSelectedRoom(null);
       await refreshFloors();
+    } catch (err) {
+      console.error('Booking failed:', err);
+      alert(err.response?.data?.error || err.response?.data?.message || err.message || 'Failed to save check-in to database');
+      throw err;
     }
   }
 
@@ -90,14 +91,15 @@ export function OwnerDashboard() {
     try {
       const targetId = checkoutData.bookingId || checkoutData.roomId;
       await bookingService.checkOut(targetId, checkoutData);
-    } catch (err) {
-      console.warn('Checkout notice:', err);
-    } finally {
       markRoomAvailable(checkoutData.roomId, checkoutData);
       setIsOccupiedModalOpen(false);
       setIsCheckoutDialogOpen(false);
       setSelectedRoom(null);
       await refreshFloors();
+    } catch (err) {
+      console.error('Checkout failed:', err);
+      alert(err.response?.data?.error || err.response?.data?.message || err.message || 'Failed to complete checkout in database');
+      throw err;
     }
   }
 

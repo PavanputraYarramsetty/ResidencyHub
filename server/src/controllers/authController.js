@@ -1,4 +1,6 @@
-const { profiles } = require('../services/datastore');
+const { resolveProfile } = require('../middleware/auth.middleware');
+const { supabase, isConfigured } = require('../config/supabase');
+const { DEFAULT_RESIDENCY_ID } = require('../services/db.helpers');
 
 async function getProfile(req, res) {
   res.json({
@@ -8,15 +10,29 @@ async function getProfile(req, res) {
 }
 
 async function login(req, res) {
-  const { email } = req.body;
+  const { email } = req.body || {};
   const cleanEmail = (email || '').toLowerCase().trim();
-  const isDemoAdmin = cleanEmail.includes('admin');
-  const role = isDemoAdmin ? 'admin' : 'owner';
+  const role = cleanEmail.includes('admin') ? 'admin' : 'owner';
 
-  const profile = profiles.find((p) => p.role === role) || profiles[0];
+  let profile = null;
+  if (isConfigured && supabase && cleanEmail) {
+    const { data } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('email', cleanEmail)
+      .limit(1)
+      .maybeSingle();
+    if (data) {
+      profile = { ...data, residency_id: DEFAULT_RESIDENCY_ID };
+    }
+  }
+
+  if (!profile) {
+    profile = await resolveProfile(role);
+  }
 
   res.json({
-    token: `demo-token-${role}`,
+    token: `demo-token-${profile.role}`,
     user: { id: profile.id, email: profile.email },
     profile,
   });

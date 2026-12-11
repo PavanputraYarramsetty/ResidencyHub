@@ -1,5 +1,5 @@
 const roomService = require('../services/room.service');
-const { DEFAULT_RESIDENCY_ID } = require('../services/datastore');
+const { DEFAULT_RESIDENCY_ID } = require('../services/db.helpers');
 
 async function getCategories(req, res, next) {
   try {
@@ -14,15 +14,15 @@ async function getCategories(req, res, next) {
 async function createCategory(req, res, next) {
   try {
     const residencyId = req.profile?.residency_id || DEFAULT_RESIDENCY_ID;
-    const { name, description, max_persons, price_per_24_hours, amenities } = req.body;
+    const { name, description, max_persons, max_occupancy, price_per_24_hours, base_price, amenities } = req.body;
     const category = await roomService.createCategory({
       residencyId,
       name,
-      base_price: price_per_24_hours,
-      max_occupancy: max_persons,
+      description,
+      base_price: price_per_24_hours ?? base_price,
+      max_occupancy: max_persons ?? max_occupancy,
+      amenities,
     });
-    if (description) category.description = description;
-    if (amenities) category.amenities = amenities;
     res.status(201).json(category);
   } catch (err) {
     next(err);
@@ -33,17 +33,16 @@ async function updateCategory(req, res, next) {
   try {
     const residencyId = req.profile?.residency_id || DEFAULT_RESIDENCY_ID;
     const { id } = req.params;
-    const { name, description, max_persons, price_per_24_hours, amenities, is_active } = req.body;
+    const { name, description, max_persons, max_occupancy, price_per_24_hours, base_price, amenities } = req.body;
     const category = await roomService.updateCategory({
       residencyId,
       id,
       name,
-      base_price: price_per_24_hours,
-      max_occupancy: max_persons,
+      description,
+      base_price: price_per_24_hours ?? base_price,
+      max_occupancy: max_persons ?? max_occupancy,
+      amenities,
     });
-    if (description !== undefined) category.description = description;
-    if (amenities !== undefined) category.amenities = amenities;
-    if (is_active !== undefined) category.is_active = Boolean(is_active);
     res.json(category);
   } catch (err) {
     next(err);
